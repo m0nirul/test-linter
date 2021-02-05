@@ -1,0 +1,2 @@
+# Core dependencies for the test-linter
+astroid>=2.15.0  # For robust AST parsing

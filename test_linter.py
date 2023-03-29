@@ -1,67 +1,100 @@
 import ast
 import sys
 
-class TestLinter(ast.NodeVisitor):
-    def __init__(self):
-        self.problems = []
+class LinterViolation:
+    """Represents a single linter violation found in a file."""
+    def __init__(self, filename: str, line: int, col: int, message: str, rule_id: str):
+        self.filename = filename
+        self.line = line
+        self.col = col
+        self.message = message
+        self.rule_id = rule_id
 
-    def visit_FunctionDef(self, node):
-        # Only check functions that look like test functions
-        if node.name.startswith('test_'):
-            has_assert = False
-            # Iterate through the function's body to find assert statements
-            for item in node.body:
-                if isinstance(item, ast.Expr) and isinstance(item.value, ast.Call) and isinstance(item.value.func, ast.Attribute):
-                    # Check for common assert methods like self.assertEqual (unittest) or specific calls
-                    if item.value.func.attr.startswith('assert'):
-                        has_assert = True
-                        break
-                elif isinstance(item, ast.Assert):
-                    has_assert = True
-                    break
-                # More complex check for pytest.raises or other context managers that imply an assertion
-                elif isinstance(item, ast.With):
-                    for withitem in item.items:
-                        if isinstance(withitem.context_expr, ast.Call) and isinstance(withitem.context_expr.func, ast.Attribute) and withitem.context_expr.func.attr == 'raises':
-                            # This is a basic detection for pytest.raises. Can be improved.
-                            has_assert = True
-                            break
-                    if has_assert: # If found in a 'with' block, no need to check further
-                        break
+    def __str__(self):
+        return f"{self.filename}:{self.line}:{self.col}: {self.rule_id} {self.message}"
 
-            if not has_assert:
-                self.problems.append(
-                    {
-                        "type": "missing-assert",
-                        "message": f"Test function '{node.name}' has no assert statements.",
-                        "line": node.lineno,
-                        "col": node.col_offset
-                    }
+    def __repr__(self):
+        return f"Violation({self.rule_id}, {self.filename}:{self.line}:{self.col}, '{self.message}')"
+
+
+class NoAssertInTestVisitor(ast.NodeVisitor):
+    """AST visitor to find test functions lacking assert statements."""
+    def __init__(self, filename: str):
+        self.filename = filename
+        self.violations: list[LinterViolation] = []
+        self._current_test_function: ast.FunctionDef | None = None
+        self._has_assert_in_current_test: bool = False
+
+    def visit_FunctionDef(self, node: ast.FunctionDef):
+        if node.name.startswith("test_"):
+            # This is potentially a test function
+            self._current_test_function = node
+            self._has_assert_in_current_test = False
+            self.generic_visit(node)  # Visit children to find asserts
+
+            # After visiting children, check if an assert was found
+            if not self._has_assert_in_current_test:
+                self.violations.append(
+                    LinterViolation(
+                        self.filename,
+                        node.lineno,
+                        node.col_offset,
+                        f"Test function '{node.name}' has no assert statement.",
+                        "TL002" # Test Linter Rule 002
+                    )
                 )
-        self.generic_visit(node) # Continue visiting child nodes
+            self._current_test_function = None # Reset for next function
+        else:
+            # Not a test function, continue visiting children normally
+            self.generic_visit(node)
 
-def lint_file(filepath):
-    """Parses a Python file and runs the linter visitor."""
-    with open(filepath, 'r', encoding='utf-8') as f:
-        tree = ast.parse(f.read(), filename=filepath)
+    def visit_Assert(self, node: ast.Assert):
+        if self._current_test_function: # Only care about asserts within a test function context
+            self._has_assert_in_current_test = True
+        self.generic_visit(node)
 
-    linter = TestLinter()
-    linter.visit(tree)
-    return linter.problems
 
-if __name__ == '__main__':
+def lint_file(filepath: str) -> list[LinterViolation]:
+    """Parses a file and returns a list of linter violations."""
+    try:
+        with open(filepath, "r", encoding="utf-8") as f:
+            tree = ast.parse(f.read(), filename=filepath)
+    except FileNotFoundError:
+        print(f"Error: File not found at {filepath}", file=sys.stderr)
+        return []
+    except SyntaxError as e:
+        print(f"Error: Syntax error in {filepath}: {e}", file=sys.stderr)
+        return []
+
+    violations: list[LinterViolation] = []
+
+    # Run TL002: No Assert In Test check
+    no_assert_visitor = NoAssertInTestVisitor(filepath)
+    no_assert_visitor.visit(tree)
+    violations.extend(no_assert_visitor.violations)
+
+    return violations
+
+def main():
+    """Main entry point for the linter CLI."""
     if len(sys.argv) < 2:
-        print("Usage: python test_linter.py <filepath>")
+        print("Usage: python test_linter.py <file1> [file2 ...]", file=sys.stderr)
         sys.exit(1)
 
-    filepath = sys.argv[1]
-    print(f"Linting {filepath}...")
-    issues = lint_file(filepath)
+    all_violations: list[LinterViolation] = []
+    for filepath in sys.argv[1:]:
+        print(f"Linting {filepath}...")
+        violations = lint_file(filepath)
+        for violation in violations:
+            print(violation)
+        all_violations.extend(violations)
 
-    if issues:
-        for issue in issues:
-            print(f"  [L{issue['line']}:{issue['col']}] {issue['message']}")
-        sys.exit(1) # Indicate failure if issues are found
+    if all_violations:
+        print(f"\nFound {len(all_violations)} violations across all files.", file=sys.stderr)
+        sys.exit(1)
     else:
-        print("  No issues found.")
+        print("\nNo violations found.")
         sys.exit(0)
+
+if __name__ == "__main__":
+    main()

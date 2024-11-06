@@ -4,4 +4,4 @@ A simple linter for Python test files to catch common issues and improve test qu
 
 ## Updates
 
-Commit 6
+Commit 8
